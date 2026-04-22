@@ -1,0 +1,12 @@
+{
+  "name": "skinsense-frontend",
+  "private": true,
+  "workspaces": ["shared", "web", "mobile"],
+  "scripts": {
+    "dev":        "npm run dev -w web",
+    "build":      "npm run build -w shared && npm run build -w web",
+    "type-check": "npm run type-check --workspaces --if-present",
+    "test":       "npm run test -w web -- --run"
+  },
+  "engines": { "node": ">=20.0.0" }
+}

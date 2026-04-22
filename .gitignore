@@ -1,0 +1,34 @@
+# Java
+target/
+*.class
+*.jar
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Node
+node_modules/
+dist/
+.expo/
+
+# CDK
+cdk/cdk.out/
+cdk/**/*.js
+cdk/**/*.d.ts
+!cdk/jest.config.js
+
+# Env
+.env
+.env.local
+!.env.example
+
+# IDE
+.idea/
+.vscode/
+.DS_Store
+
+# Logs
+*.log

@@ -1,0 +1,204 @@
+name: Deploy
+
+on:
+  push:
+    branches: [master]
+
+env:
+  ECR_REGISTRY: ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.${{ secrets.AWS_REGION }}.amazonaws.com
+
+jobs:
+
+  detect-changes:
+    runs-on: ubuntu-latest
+    outputs:
+      api:       ${{ steps.filter.outputs.api }}
+      ml-model:  ${{ steps.filter.outputs.ml-model }}
+      ingestion: ${{ steps.filter.outputs.ingestion }}
+      frontend:  ${{ steps.filter.outputs.frontend }}
+      cdk:       ${{ steps.filter.outputs.cdk }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            api:
+              - 'backend/api/**'
+            ml-model:
+              - 'backend/ml-model/**'
+            ingestion:
+              - 'backend/ingestion/**'
+            frontend:
+              - 'frontend/**'
+            cdk:
+              - 'cdk/**'
+
+  build-api:
+    needs: detect-changes
+    if: needs.detect-changes.outputs.api == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region:            ${{ secrets.AWS_REGION }}
+      - uses: aws-actions/amazon-ecr-login@v2
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: temurin
+          cache: maven
+      - run: mvn clean package -DskipTests --no-transfer-progress
+        working-directory: backend/api
+      - run: |
+          IMAGE=$ECR_REGISTRY/skinsense-api
+          docker build -t $IMAGE:latest -t $IMAGE:${{ github.sha }} backend/api
+          docker push $IMAGE:latest
+          docker push $IMAGE:${{ github.sha }}
+
+  # Builds the Lambda container image and updates the function directly.
+  # Entirely independent of the EC2 deployment path.
+  build-ml-model:
+    needs: detect-changes
+    if: needs.detect-changes.outputs.ml-model == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region:            ${{ secrets.AWS_REGION }}
+      - uses: aws-actions/amazon-ecr-login@v2
+      - name: Build and push Lambda image
+        run: |
+          IMAGE=$ECR_REGISTRY/skinsense-ml
+          docker build -t $IMAGE:latest -t $IMAGE:${{ github.sha }} backend/ml-model
+          docker push $IMAGE:latest
+          docker push $IMAGE:${{ github.sha }}
+      - name: Update Lambda to use new image
+        run: |
+          aws lambda update-function-code \
+            --function-name skinsense-ml-inference \
+            --image-uri $ECR_REGISTRY/skinsense-ml:${{ github.sha }} \
+            --region ${{ secrets.AWS_REGION }}
+
+  build-ingestion:
+    needs: detect-changes
+    if: needs.detect-changes.outputs.ingestion == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region:            ${{ secrets.AWS_REGION }}
+      - uses: aws-actions/amazon-ecr-login@v2
+      - run: |
+          IMAGE=$ECR_REGISTRY/skinsense-ingestion
+          docker build -t $IMAGE:latest -t $IMAGE:${{ github.sha }} backend/ingestion
+          docker push $IMAGE:latest
+          docker push $IMAGE:${{ github.sha }}
+
+  deploy-cdk:
+    needs: detect-changes
+    if: needs.detect-changes.outputs.cdk == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region:            ${{ secrets.AWS_REGION }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: cdk/package-lock.json
+      - run: npm ci
+        working-directory: cdk
+      - run: npx cdk deploy --all --require-approval never
+        working-directory: cdk
+        env:
+          CDK_DEFAULT_ACCOUNT: ${{ secrets.AWS_ACCOUNT_ID }}
+          CDK_DEFAULT_REGION:  ${{ secrets.AWS_REGION }}
+
+  deploy-frontend:
+    needs: detect-changes
+    if: needs.detect-changes.outputs.frontend == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region:            ${{ secrets.AWS_REGION }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+        working-directory: frontend
+      - run: npm run build -w web
+        working-directory: frontend
+        env:
+          VITE_API_BASE_URL: ${{ secrets.API_BASE_URL }}
+      - run: |
+          aws s3 sync frontend/web/dist s3://${{ secrets.S3_BUCKET_NAME }} --delete
+          aws cloudfront create-invalidation \
+            --distribution-id ${{ secrets.CLOUDFRONT_DISTRIBUTION_ID }} \
+            --paths "/*"
+
+  # Restarts EC2 containers (api, ingestion, postgres).
+  # Postgres pulls the official public image. Api and ingestion pull from ECR.
+  # The ML Lambda is updated independently by build-ml-model above.
+  update-ec2:
+    needs: [build-api, build-ingestion]
+    if: |
+      always() && (
+        needs.build-api.result       == 'success' ||
+        needs.build-ingestion.result == 'success'
+      )
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region:            ${{ secrets.AWS_REGION }}
+      - run: aws s3 cp docker-compose.yml s3://${{ secrets.S3_BUCKET_NAME }}/deploy/docker-compose.yml
+      - name: Send SSM command
+        run: |
+          CMD_ID=$(aws ssm send-command \
+            --instance-ids "${{ secrets.EC2_INSTANCE_ID }}" \
+            --document-name "AWS-RunShellScript" \
+            --parameters 'commands=[
+              "set -e",
+              "cd /app",
+              "aws s3 cp s3://${{ secrets.S3_BUCKET_NAME }}/deploy/docker-compose.yml docker-compose.yml",
+              "aws ecr get-login-password --region ${{ secrets.AWS_REGION }} | docker login --username AWS --password-stdin ${{ env.ECR_REGISTRY }}",
+              "docker-compose pull",
+              "docker-compose up -d",
+              "docker system prune -f --filter until=24h"
+            ]' \
+            --query "Command.CommandId" --output text)
+          for i in $(seq 1 30); do
+            STATUS=$(aws ssm get-command-invocation \
+              --command-id "$CMD_ID" \
+              --instance-id "${{ secrets.EC2_INSTANCE_ID }}" \
+              --query "Status" --output text 2>/dev/null || echo "Pending")
+            echo "[$i] $STATUS"
+            [[ "$STATUS" == "Success"  ]] && exit 0
+            [[ "$STATUS" == "Failed"   ]] && exit 1
+            [[ "$STATUS" == "TimedOut" ]] && exit 1
+            sleep 10
+          done
+          exit 1

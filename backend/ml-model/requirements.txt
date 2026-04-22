@@ -1,0 +1,6 @@
+Pillow==10.2.0
+numpy==1.26.4
+# Add your model framework here (uncomment one):
+# torch==2.2.1
+# torchvision==0.17.1
+# tensorflow==2.15.0

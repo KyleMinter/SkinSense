@@ -1,0 +1,65 @@
+version: "3.9"
+
+# The ML model is NOT here — it runs as an AWS Lambda function.
+# For local dev, stub MlModelService or invoke the deployed Lambda directly.
+
+services:
+
+  # Official postgres image — no custom Dockerfile needed since Flyway
+  # (inside the Spring Boot API) manages the entire schema.
+  postgres:
+    image: postgres:16-alpine
+    container_name: skinsense-postgres
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      POSTGRES_DB:       ${POSTGRES_DB}
+      POSTGRES_USER:     ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - skinsense-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  ingestion:
+    build: ./backend/ingestion
+    container_name: skinsense-ingestion
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - skinsense-net
+
+  api:
+    build: ./backend/api
+    container_name: skinsense-api
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      SPRING_DATASOURCE_URL:      jdbc:postgresql://postgres:5432/${POSTGRES_DB}
+      SPRING_DATASOURCE_USERNAME: ${POSTGRES_USER}
+      SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD}
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - skinsense-net
+
+networks:
+  skinsense-net:
+    driver: bridge
+
+volumes:
+  postgres_data:
+    name: skinsense-postgres-data
